@@ -34,6 +34,11 @@ contract FluidLendStrategy is BaseUpgradeableStrategy {
     mapping(address => uint256) public rewardPerSec;
     mapping(address => uint256) public distributionTime;
 
+    // Fluid refused the fee redemption or the supply (see _handleFee and _supply): nothing is lost,
+    // the amount is retried by a later hard work
+    event FeeRedeemSkipped(uint256 fee);
+    event SupplySkipped(uint256 amount);
+
     constructor() BaseUpgradeableStrategy() {
         assert(
             _FTOKEN_SLOT ==
@@ -124,7 +129,13 @@ contract FluidLendStrategy is BaseUpgradeableStrategy {
         _accrueFee();
         uint256 fee = pendingFee();
         if (fee > 1e3) {
-            _redeem(fee);
+            // Fluid rejects any supply or withdraw below a per-token minimum (FluidLiquidityError 11024,
+            // OperateAmountTooSmall). A fee that cannot be redeemed yet stays pending and is collected by a
+            // later hard work: collecting the fee must never block the hard work.
+            if (!_tryRedeem(fee)) {
+                emit FeeRedeemSkipped(fee);
+                return;
+            }
             address _underlying = underlying();
             fee = Math.min(fee, IERC20(_underlying).balanceOf(address(this)));
             uint256 balanceIncrease = fee.mul(feeDenominator()).div(
@@ -161,11 +172,13 @@ contract FluidLendStrategy is BaseUpgradeableStrategy {
         _liquidateRewards();
         address _underlying = underlying();
         _redeemAll();
-        if (IERC20(_underlying).balanceOf(address(this)) > 0) {
-            IERC20(_underlying).safeTransfer(
-                vault(),
-                IERC20(_underlying).balanceOf(address(this))
-            );
+        // Keep back the fee that _handleFee could not pay out yet. Handing it to the vault along with
+        // everything else would leave pendingFee with nothing behind it, and investedUnderlyingBalance()
+        // would then have to report less than zero.
+        uint256 balance = IERC20(_underlying).balanceOf(address(this));
+        uint256 fee = pendingFee();
+        if (balance > fee) {
+            IERC20(_underlying).safeTransfer(vault(), balance.sub(fee));
         }
         _updateStoredBalance();
     }
@@ -183,6 +196,12 @@ contract FluidLendStrategy is BaseUpgradeableStrategy {
 
     function withdrawToVault(uint256 amountUnderlying) public restricted {
         _accrueFee();
+        // What backs the pending fee is not the vault's to take, whichever way the funds are freed below.
+        // The vault never asks for more than investedUnderlyingBalance(), so this only limits a direct call.
+        amountUnderlying = Math.min(
+            amountUnderlying,
+            investedUnderlyingBalance()
+        );
         address _underlying = underlying();
         uint256 balance = IERC20(_underlying).balanceOf(address(this));
         if (amountUnderlying <= balance) {
@@ -191,7 +210,11 @@ contract FluidLendStrategy is BaseUpgradeableStrategy {
         }
         uint256 toRedeem = amountUnderlying.sub(balance);
         // get some of the underlying
-        _redeem(toRedeem);
+        if (!_tryRedeem(toRedeem)) {
+            // Fluid refuses a withdrawal below its minimum: take everything out instead, the part that
+            // is not needed goes back in below
+            _redeemAll();
+        }
         balance = IERC20(_underlying).balanceOf(address(this));
         // transfer the amount requested (or the amount we have) back to vault()
         IERC20(_underlying).safeTransfer(
@@ -210,13 +233,24 @@ contract FluidLendStrategy is BaseUpgradeableStrategy {
     }
 
     function _liquidateRewards() internal {
+        if (rewardTokens.length == 0) {
+            // No reward tokens to sell (the ETH strategy)
+            return;
+        }
         if (!sell()) {
             // Profits can be disabled for possible simplified and rapid exit
             emit ProfitsNotCollected(sell(), false);
             return;
         }
         address _rewardToken = rewardToken();
+        address _underlying = underlying();
         address _universalLiquidator = universalLiquidator();
+        // When the reward token is the underlying itself, the underlying that already sits in the strategy is
+        // principal waiting to be invested (the vault sends deposits right before the hard work), not profit.
+        // Only what the swaps below add on top of it is.
+        uint256 principal = _rewardToken == _underlying
+            ? IERC20(_underlying).balanceOf(address(this))
+            : 0;
         for (uint256 i; i < rewardTokens.length; i++) {
             address token = rewardTokens[i];
             uint256 balance = IERC20(token).balanceOf(address(this));
@@ -239,7 +273,9 @@ contract FluidLendStrategy is BaseUpgradeableStrategy {
                 );
             }
         }
-        uint256 rewardBalance = IERC20(_rewardToken).balanceOf(address(this));
+        uint256 rewardBalance = IERC20(_rewardToken)
+            .balanceOf(address(this))
+            .sub(principal);
         _notifyProfitInRewardToken(_rewardToken, rewardBalance);
         uint256 remainingRewardBalance = IERC20(_rewardToken).balanceOf(
             address(this)
@@ -249,7 +285,6 @@ contract FluidLendStrategy is BaseUpgradeableStrategy {
             return;
         }
 
-        address _underlying = underlying();
         if (_underlying != _rewardToken) {
             IERC20(_rewardToken).safeApprove(_universalLiquidator, 0);
             IERC20(_rewardToken).safeApprove(
@@ -322,11 +357,13 @@ contract FluidLendStrategy is BaseUpgradeableStrategy {
      * Returns the current balance.
      */
     function investedUnderlyingBalance() public view returns (uint256) {
-        return
-            IERC20(underlying())
-                .balanceOf(address(this))
-                .add(storedBalance())
-                .sub(pendingFee());
+        uint256 total = IERC20(underlying()).balanceOf(address(this)).add(
+            storedBalance()
+        );
+        uint256 fee = pendingFee();
+        // Clamped rather than subtracted outright: this is read by every vault entrypoint, so
+        // an underflow here would take deposits, withdrawals and the share price down with it.
+        return total > fee ? total.sub(fee) : 0;
     }
 
     function _supply(uint256 amount) internal {
@@ -334,7 +371,12 @@ contract FluidLendStrategy is BaseUpgradeableStrategy {
         address _fToken = fToken();
         IERC20(_underlying).safeApprove(_fToken, 0);
         IERC20(_underlying).safeApprove(_fToken, amount);
-        IERC4626(_fToken).deposit(amount, address(this));
+        // Fluid rejects a supply below its per-token minimum. An amount that cannot be supplied yet stays in the
+        // strategy, where investedUnderlyingBalance() still counts it, and is supplied together with later funds.
+        try IERC4626(_fToken).deposit(amount, address(this)) {} catch {
+            IERC20(_underlying).safeApprove(_fToken, 0);
+            emit SupplySkipped(amount);
+        }
     }
 
     function _redeem(uint256 amountUnderlying) internal {
@@ -344,6 +386,23 @@ contract FluidLendStrategy is BaseUpgradeableStrategy {
             address(this),
             address(this)
         );
+    }
+
+    /**
+     * Same as _redeem, but reports a failed withdrawal instead of reverting.
+     */
+    function _tryRedeem(uint256 amountUnderlying) internal returns (bool) {
+        try
+            IERC4626(fToken()).withdraw(
+                amountUnderlying,
+                address(this),
+                address(this)
+            )
+        {
+            return true;
+        } catch {
+            return false;
+        }
     }
 
     function _redeemAll() internal {
