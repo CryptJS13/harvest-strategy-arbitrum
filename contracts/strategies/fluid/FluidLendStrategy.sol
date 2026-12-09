@@ -34,8 +34,8 @@ contract FluidLendStrategy is BaseUpgradeableStrategy {
     mapping(address => uint256) public rewardPerSec;
     mapping(address => uint256) public distributionTime;
 
-    // Fluid refused the fee redemption or the supply (see _handleFee and _supply): nothing is lost,
-    // the amount is retried by a later hard work
+    // The fee could not be taken out of Fluid, or Fluid refused the supply (see _handleFee and _supply):
+    // nothing is lost, the amount is retried by a later hard work
     event FeeRedeemSkipped(uint256 fee);
     event SupplySkipped(uint256 amount);
 
@@ -125,14 +125,30 @@ contract FluidLendStrategy is BaseUpgradeableStrategy {
         _updateStoredBalance();
     }
 
+    /**
+     * Fluid refuses any supply or withdrawal below a per-token minimum, so a position below it could not be
+     * taken out anymore. The strategy does not supply when its Fluid position would stay below minPosition(),
+     * and takes the whole position out rather than redeem part of it and leave less than minPosition() behind
+     * (withdrawToVault, _handleFee). The wrappers set it with a margin above Fluid's minimum, for rounding.
+     */
+    function minPosition() public view virtual returns (uint256) {
+        return 0;
+    }
+
     function _handleFee() internal {
         _accrueFee();
         uint256 fee = pendingFee();
         if (fee > 1e3) {
             // Fluid rejects any supply or withdraw below a per-token minimum (FluidLiquidityError 11024,
             // OperateAmountTooSmall). A fee that cannot be redeemed yet stays pending and is collected by a
-            // later hard work: collecting the fee must never block the hard work.
-            if (!_tryRedeem(fee)) {
+            // later hard work: collecting the fee must never block the hard work. When redeeming only the
+            // fee would leave less than minPosition() in Fluid, the whole position is taken out instead:
+            // what is left after the fee stays in the strategy, still counted, until _investAllUnderlying
+            // supplies it.
+            bool redeemed = fee.add(minPosition()) > currentBalance()
+                ? _tryRedeemAll()
+                : _tryRedeem(fee);
+            if (!redeemed) {
                 emit FeeRedeemSkipped(fee);
                 return;
             }
@@ -163,7 +179,12 @@ contract FluidLendStrategy is BaseUpgradeableStrategy {
         uint256 underlyingBalance = IERC20(_underlying).balanceOf(
             address(this)
         );
-        if (underlyingBalance > 1e2) {
+        // Fluid rounds the new position down: a supply that would leave the position below minPosition()
+        // waits in the strategy, still counted, until it can be supplied together with later funds
+        if (
+            underlyingBalance > 1e2 &&
+            underlyingBalance.add(currentBalance()) >= minPosition()
+        ) {
             _supply(underlyingBalance);
         }
     }
@@ -210,9 +231,14 @@ contract FluidLendStrategy is BaseUpgradeableStrategy {
         }
         uint256 toRedeem = amountUnderlying.sub(balance);
         // get some of the underlying
-        if (!_tryRedeem(toRedeem)) {
-            // Fluid refuses a withdrawal below its minimum: take everything out instead, the part that
-            // is not needed goes back in below
+        if (
+            toRedeem.add(minPosition()) > currentBalance() ||
+            !_tryRedeem(toRedeem)
+        ) {
+            // Fluid refuses a withdrawal below its minimum, and a position left below it could not be taken
+            // out later (the last holder's exit, withdrawAll, emergencyExit): in both cases take everything
+            // out instead. What the vault did not ask for is supplied again below when it is enough for
+            // _investAllUnderlying; otherwise, and while investing is paused, it stays here, still counted
             _redeemAll();
         }
         balance = IERC20(_underlying).balanceOf(address(this));
@@ -222,7 +248,7 @@ contract FluidLendStrategy is BaseUpgradeableStrategy {
             Math.min(amountUnderlying, balance)
         );
         balance = IERC20(_underlying).balanceOf(address(this));
-        if (balance > 1e1) {
+        if (balance > 1e1 && !pausedInvesting()) {
             _investAllUnderlying();
         }
         _updateStoredBalance();
@@ -399,6 +425,22 @@ contract FluidLendStrategy is BaseUpgradeableStrategy {
                 address(this)
             )
         {
+            return true;
+        } catch {
+            return false;
+        }
+    }
+
+    /**
+     * Same as _redeemAll, but reports a failed redemption instead of reverting. Nothing to redeem counts as failed.
+     */
+    function _tryRedeemAll() internal returns (bool) {
+        address _fToken = fToken();
+        uint256 shares = IERC20(_fToken).balanceOf(address(this));
+        if (shares == 0) {
+            return false;
+        }
+        try IERC4626(_fToken).redeem(shares, address(this), address(this)) {
             return true;
         } catch {
             return false;

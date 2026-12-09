@@ -23,6 +23,11 @@ contract FluidLendStrategyMainnet_USDT is FluidLendStrategy {
     );
   }
 
+  // twice Fluid's minimum operate amount for USDT (1e4), as a margin for rounding
+  function minPosition() public pure override returns (uint256) {
+    return 2e4;
+  }
+
   function finalizeUpgrade() override external onlyGovernance {
     address fluid = address(0x61E030A56D33e8260FdD81f03B162A79Fe3449Cd);
     _setRewardToken(fluid);

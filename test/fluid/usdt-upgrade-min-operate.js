@@ -17,6 +17,16 @@ runMinOperateSuite({
   // this vault runs an older implementation that does not hard work on withdraw: no holder check
   holder: null,
   noHardWorkOnWithdraw: true,
+  // every holder of the vault at the pinned block, the largest first
+  holders: [
+    "0x5528c922454e17e1e980dc01c80d23b98082bf1e",
+    "0x9a4c49ddf23cc599bb94d00b299525bd46160bea",
+    "0x6a74649acfd7822ae8fb78463a9f2192752e5aa2",
+    "0x7b8a84f9fcff2546d4992e154fdba49e5015dd97",
+    "0xeda8dec60b6c2055b61939dda41e9173bab372b2",
+  ],
+  // the reward tokens the upgrade configures
+  rewardTokens: [fluid],
   // No FLUID is sent to the strategy here: selling rewards is covered by the *-upgrade-rewards.js
   // tests at their own block.
   fluid: null,
@@ -25,6 +35,7 @@ runMinOperateSuite({
   dust: "5000",               // above the strategy's own 1e2 threshold, below the Fluid minimum
   farmerBalance: "20000000000",
   depositAmount: "5000000000", // 5,000 USDT
+  tinyDeposit: "100",          // a holder worth far less than the Fluid minimum
   liquidation: [
     {"uniV3": [fluid, weth]},
     {"uniV3": [fluid, weth, usdt]},

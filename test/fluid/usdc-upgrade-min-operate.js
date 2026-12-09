@@ -17,6 +17,17 @@ runMinOperateSuite({
   // a real depositor of the vault at the pinned block
   holder: "0x49f4d0222c880d4780b636662f5f18f572f2f88a",
   holderShares: "100000000",
+  // every holder of the vault at the pinned block, the largest first
+  holders: [
+    "0x49f4d0222c880d4780b636662f5f18f572f2f88a",
+    "0x6a74649acfd7822ae8fb78463a9f2192752e5aa2",
+    "0xcbe4d68dda8f956bccb1f03c0d80e373be5aaf03",
+    "0xc015d83e24fdde23100ad1e9bad837878fbfab94",
+    "0x7fbfd8cda97c0221b39c581c34afd24c523a3990",
+    "0xe63be7b53f644eacd99a321ba21264e3d6685e54",
+  ],
+  // the reward tokens the upgrade configures
+  rewardTokens: [fluid],
   // No FLUID is sent to the strategy here: selling rewards is covered by the *-upgrade-rewards.js
   // tests at their own block.
   fluid: null,
@@ -25,6 +36,7 @@ runMinOperateSuite({
   dust: "5000",               // above the strategy's own 1e2 threshold, below the Fluid minimum
   farmerBalance: "20000000000",
   depositAmount: "5000000000", // 5,000 USDC
+  tinyDeposit: "100",          // a holder worth far less than the Fluid minimum
   liquidation: [
     {"uniV3": [fluid, weth]},
     {"uniV3": [fluid, weth, usdc]},
